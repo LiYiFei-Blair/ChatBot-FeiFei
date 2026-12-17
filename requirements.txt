@@ -1,0 +1,10 @@
+# core (needed for reading briefs)
+pypdf
+python-docx
+# optional
+vaderSentiment      # mood-aware replies
+transformers        # small local language model (Qwen2.5-0.5B-Instruct), needs torch too
+torch
+PyQt6               # the pet window (or use the Tk version, which needs nothing extra)
+Pillow              # Tk pet image
+reportlab           # only to rebuild the made-up test briefs and one test

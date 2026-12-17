@@ -1,0 +1,18 @@
+{
+  "source": "Official UAL colleges page, https://arts.ac.uk/colleges, checked 5 Dec 2026. Descriptions are shortened from the site; please re-check before relying on them.",
+  "ual": "UAL (University of the Arts London) is made up of six colleges and several institutes. Say 'colleges' or 'institutes' to see them, or 'about <name>'.",
+  "colleges": [
+    {"name": "Camberwell College of Arts", "aliases": ["camberwell"], "about": "A renowned art and design college that sees creativity as a way to create positive social impact.", "url": "https://www.arts.ac.uk/colleges/camberwell-college-of-arts"},
+    {"name": "Central Saint Martins", "aliases": ["csm", "central saint martins"], "about": "A world-famous arts and design college.", "url": "https://www.arts.ac.uk/colleges/central-saint-martins"},
+    {"name": "Chelsea College of Arts", "aliases": ["chelsea"], "about": "One of London's most prestigious art and design colleges, known for producing leading artists and designers.", "url": "https://www.arts.ac.uk/colleges/chelsea-college-of-arts"},
+    {"name": "London College of Communication", "aliases": ["lcc"], "about": "A world leader in creative communications education, working across design, media and screen.", "url": "https://www.arts.ac.uk/colleges/london-college-of-communication"},
+    {"name": "London College of Fashion", "aliases": ["lcf"], "about": "A world leader in fashion design, media and business education, with over a century of nurturing creative talent.", "url": "https://www.arts.ac.uk/colleges/london-college-of-fashion"},
+    {"name": "Wimbledon College of Arts", "aliases": ["wimbledon"], "about": "A college with a world-class reputation for teaching performance.", "url": "https://www.arts.ac.uk/colleges/wimbledon-college-of-arts"}
+  ],
+  "institutes": [
+    {"name": "UAL Creative Computing Institute", "aliases": ["cci", "creative computing institute"], "about": "Courses, research, partnerships and events that explore computer science and creative practice.", "url": "https://www.arts.ac.uk/creative-computing-institute"},
+    {"name": "UAL Decolonising Arts Institute", "aliases": ["decolonising arts institute"], "about": "Aims to challenge colonial and imperial legacies and drive social, cultural and institutional change.", "url": "https://www.arts.ac.uk/ual-decolonising-arts-institute"},
+    {"name": "UAL Fashion Textiles and Technology Institute", "aliases": ["ftti"], "about": "Delivers sustainable innovation across the fashion and textiles value chain.", "url": "https://www.arts.ac.uk/ual-fashion-textiles-and-technology-institute"},
+    {"name": "AKO Storytelling Institute", "aliases": ["storytelling institute", "ako"], "about": "Works to build a world-leading understanding of how narrative and storytelling can bring about change.", "url": "https://www.arts.ac.uk/storytelling-institute"}
+  ]
+}

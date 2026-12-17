@@ -1,0 +1,9 @@
+[
+  {"keywords": ["moodle", "ual moodle"], "url": "https://moodle.arts.ac.uk/login/index.php?loginredirect=1", "say": "Opening UAL Moodle for you"},
+  {"keywords": ["library", "ual library", "bibliography"], "url": "https://libsearch.arts.ac.uk/", "say": "FeiFei opens the UAL Library"},
+  {"keywords": ["portal", "ual portal"], "url": "https://ualportal.arts.ac.uk/urd/sits.urd/run/SIW_LGN", "say": "FeiFei opens your UAL Portal"},
+  {"keywords": ["github", "git"], "url": "https://github.com/", "say": "FeiFei opens GitHub"},
+  {"keywords": ["slack"], "url": "https://app.slack.com/", "say": "FeiFei jumps into Slack with you"},
+  {"keywords": ["regex", "regex101"], "url": "https://regex101.com/", "say": "FeiFei opens Regex101"},
+  {"keywords": ["eliza"], "url": "https://sites.google.com/view/elizaarchaeology/try-eliza", "say": "FeiFei brings ELIZA to life"}
+]
