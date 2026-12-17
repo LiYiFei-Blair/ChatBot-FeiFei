@@ -104,4 +104,31 @@ assert "No timer is running" in say("how long is left")
 say("focus 999"); assert bot.focus.total == 180 * 60
 say("focus 0"); assert bot.focus.total == 60
 assert make().store.data["settings"]["focus_sessions"]["2027-01-20"] == 2
+# ---- weather + opening message ------------------------------------------------------------
+import weather
+SAMPLE = {"current": {"temperature_2m": 7.6, "weather_code": 61},
+          "daily": {"temperature_2m_min": [4.2], "temperature_2m_max": [9.1],
+                    "precipitation_probability_max": [70], "weather_code": [61]}}
+txt = weather.describe(SAMPLE, "London")
+assert "light rain" in txt and "4 to 9°C" in txt and "70%" in txt and "umbrella" in txt
+dry = {"current": {"temperature_2m": 2, "weather_code": 0},
+       "daily": {"temperature_2m_min": [-1], "temperature_2m_max": [4], "precipitation_probability_max": [5], "weather_code": [0]}}
+d = weather.describe(dry, "London"); assert "clear" in d and "umbrella" not in d and "Wrap up warm" in d
+assert "icy" in weather.describe({"current": {"temperature_2m": 0, "weather_code": 73},
+    "daily": {"temperature_2m_min": [-3], "temperature_2m_max": [0], "precipitation_probability_max": [60], "weather_code": [73]}}, "X")
+assert weather.today_text(None, lambda la, lo: 1 / 0) is None                    # offline -> no weather, no crash
+
+bot = make(date(2027, 1, 20)); say = bot.generate_response
+bot.fetch_weather = lambda la, lo: SAMPLE
+bot.geocode = lambda name: {"name": "Manchester", "lat": 53.48, "lon": -2.24} if name.lower() == "manchester" else None
+assert "Today in London" in say("weather") and "Today in London" in bot.weather_text()
+assert "Today in Manchester" in say("weather in Manchester")
+assert "couldn't find a city" in say("weather in Nowhereville")
+assert "use Manchester" in say("set city Manchester") and "Today in Manchester" in say("what's the weather")
+bot.fetch_weather = lambda la, lo: 1 / 0
+assert "couldn't reach" in say("weather")
+o = UALPetBot(store_path=tmp / "fresh.json", use_llm=False, today=date(2027, 1, 20)).opening_message()
+assert o.startswith("Hi! Say 'load brief'") and "Coming up" not in o            # nothing stored for a new student
+b2 = make(date(2027, 1, 20)); b2.generate_response(f"load brief {S/'brief_D_requirements.txt'}"); b2.generate_response("keep all")
+o = b2.opening_message(); assert o.startswith("Hi! Say 'load brief'") and "Coming up:" in o and "Interactive Prototype" in o
 print("features OK")

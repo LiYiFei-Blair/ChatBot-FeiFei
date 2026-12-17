@@ -25,12 +25,13 @@ This version turns it into something any student could use.
    the iPhone timer, with 15 / 25 / 50 shortcuts.
    She sits on the top edge of the macOS Dock by default; drag her sideways along it
    (right-click > "Sit on the Dock" toggles it).
-8. **Keeps your mood in mind.** If you sound stressed she comforts you before listing deadlines.
+8. **Greets you with what matters.** When she opens, the chat card starts with how to begin, your next deadlines and today's weather (`weather`, `weather in <city>`, `set city <city>`).
+9. **Keeps your mood in mind.** If you sound stressed she comforts you before listing deadlines.
    A small local model (Qwen2.5-0.5B) is optional; without it she uses ready-made lines.
 
 ## Privacy by design
 * She never asks for passwords and never signs in to Moodle or the portal.
-* Everything runs on your computer. Nothing is sent anywhere.
+* Everything runs on your computer. The one thing she sends over the internet is the weather: a city's coordinates (London unless you say `set city <name>`) to Open-Meteo, a free service with no account. Nothing about you or your documents is sent. With no connection she just skips the weather.
 * She stores only confirmed deadlines in `term_data.json`. Say **forget my term** to delete it.
 * Once you confirm deadlines she also keeps that brief's text in `term_data_briefs.json` on your computer, so you can
   ask questions about it. **forget my term** deletes this too. Both files are in `.gitignore`.
@@ -73,5 +74,5 @@ The real test is a set of real briefs, to be run before anyone relies on this.
 * Reading scanned documents; a two-way calendar sync; a to-do checklist drawn from the brief.
 
 ## Files
-`ual_pet_bot.py` the pet's brain · `brief_reader.py` finds dates in documents · `term_store.py` remembers confirmed deadlines · `brief_qa.py` quotes answers from a brief · `calendar_export.py` makes the .ics · `focus_timer.py` the timer logic · `feifei_widgets.py` + `wheel_model.py` the scroll-wheel picker ·
+`ual_pet_bot.py` the pet's brain · `brief_reader.py` finds dates in documents · `term_store.py` remembers confirmed deadlines · `brief_qa.py` quotes answers from a brief · `calendar_export.py` makes the .ics · `weather.py` today's weather · `focus_timer.py` the timer logic · `feifei_widgets.py` + `wheel_model.py` the scroll-wheel picker ·
 `links.json` `guide.json` `replies.py` content · `docs/history/` the original 2025 commit notes · `legacy/` the first window prototype.

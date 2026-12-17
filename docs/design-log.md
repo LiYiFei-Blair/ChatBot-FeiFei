@@ -49,3 +49,16 @@ is printed in the terminal 0.7 s after start so the position can be checked.
 Pet and cards were too large next to a normal screen. SCALE 1.3 -> 0.8 (about 140 x 105 pt), chat card 340x440 -> 270x340,
 timer picker 280x380 -> 236x300, smaller type, smaller timer pill and bubble. Window is 236 pt wide with her centred so the
 bubble still has room. She starts on the Dock automatically (no menu step needed).
+
+## 17 Dec 2026 — chat card above her head
+Screenshot: the tall card beside her ran down over the Dock icons. She lives at the bottom of the screen, so the free space
+is above her. The chat is now a landscape card (360 x 200, input / Send / Load brief on one row) centred above her head;
+the timer wheel card goes there too. If she has been lifted so high that there is no room, cards fall back to the side.
+
+## 17 Dec 2026 — speech bubble removed, greeting moves into the chat card
+Problems from a recording: the bubble sometimes rendered invisible (worked on the second run, not the first), and the bubble
+and the chat card both wanted the space above her head, so only one could show.
+Decision: no bubble at all. The chat card opens by itself when she wakes up and starts with: how to begin ('load brief'),
+what is coming up, and today's weather (fetched in the background, so the card appears at once). Timer events
+(finished, break over) are also announced in the card; in the last minute the timer pill blinks. Her window is now small (160 wide).
+Weather: Open-Meteo, no key, only a city's coordinates are sent; offline = no weather line. Default London, `set city <name>` to change.

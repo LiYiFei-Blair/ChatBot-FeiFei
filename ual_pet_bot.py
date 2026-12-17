@@ -24,6 +24,7 @@ from pathlib import Path
 from chatbot_base import ChatbotBase
 from brief_reader import course_title_guess, find_candidates, read_pages
 import brief_qa
+import weather
 from calendar_export import build_ics
 from focus_timer import FocusTimer
 from replies import NEGATIVE_REPLIES, PERSONA, POSITIVE_REPLIES
@@ -61,6 +62,8 @@ class UALPetBot(ChatbotBase):
         self.session_briefs: list[dict] = []     # briefs read this session (kept on disk only once confirmed)
         self.focus = FocusTimer(focus_clock) if focus_clock else FocusTimer()
         self.export_dir = Path(export_dir) if export_dir else (Path.home() / "Downloads")
+        self.fetch_weather = weather.fetch          # tests replace this so nothing goes online
+        self.geocode = weather.geocode
         self.open_file = self._open_with_system  # tests replace this so nothing really opens
 
         self.analyzer = SentimentIntensityAnalyzer() if SentimentIntensityAnalyzer else None
@@ -88,6 +91,8 @@ class UALPetBot(ChatbotBase):
         self.resume_kw = re.compile(r"^\s*(?:resume|continue)(?:\s+(?:focus|timer))?\s*$", re.I)
         self.left_kw = re.compile(r"(how (?:long|much time)|time left|\bleft\b\??$)", re.I)
         self.calendar_kw = re.compile(r"\b(?:export|add|send|save|download)\b.*\b(?:calendar|ics)\b|^\s*(?:calendar|ics)\s*$", re.I)
+        self.weather_kw = re.compile(r"^\s*(?:what'?s\s+the\s+)?weather(?:\s+(?:in|for)\s+(?P<c>[A-Za-z .'-]{2,40}))?\s*\??$", re.I)
+        self.city_kw = re.compile(r"^\s*(?:set|change)\s+(?:my\s+)?city(?:\s+to)?\s+(?P<c>[A-Za-z .'-]{2,40})\s*$", re.I)
         self.week_kw = re.compile(r"\b(this week|week ahead|weekly|digest)\b", re.I)
         self.about_kw = re.compile(r"\babout\s+(?P<who>.+)$", re.I)
 
@@ -356,7 +361,7 @@ class UALPetBot(ChatbotBase):
             self.store.daily_reminder = False
             return "FeiFei puts away the reminder wand"
 
-        for handler in (self.focus_reply, self.calendar_reply, self.week_reply, self.brief_reply):
+        for handler in (self.focus_reply, self.calendar_reply, self.week_reply, self.weather_reply, self.brief_reply):
             r = handler(text)
             if r is not None:
                 return r
@@ -407,6 +412,50 @@ class UALPetBot(ChatbotBase):
             return ("I haven't read a brief yet. Say 'load brief' first, then ask me things like "
                     "'what's the word count?'") if brief_qa.ASK_PREFIX.match(text) else None
         return brief_qa.answer(text, briefs)
+
+    # ------------------------------------------------ opening message + weather
+    def opening_message(self) -> str:
+        """First lines in the chat: how to start, then what is coming up."""
+        lines = ["Hi! Say 'load brief' or press the button, and I'll learn your deadlines."]
+        today = self._today()
+        rows = self.store.upcoming(today)[:3]
+        if rows:
+            lines.append("Coming up:\n" + "\n".join(self._row(*r) for r in rows))
+        elif self.store.has_items():
+            lines.append("Nothing is due soon.")
+        return "\n\n".join(lines)
+
+    def _city(self) -> dict:
+        return self.store.data.get("settings", {}).get("city") or weather.DEFAULT_CITY
+
+    def weather_text(self) -> str | None:
+        """Today's weather for the saved city, or None when offline."""
+        return weather.today_text(self._city(), self.fetch_weather)
+
+    def weather_reply(self, text: str):
+        m = self.city_kw.match(text)
+        if m:
+            try:
+                found = self.geocode(m.group("c").strip())
+            except Exception:
+                return "I couldn't look up that city (no connection?). Try again later."
+            if not found:
+                return f"I couldn't find a city called '{m.group('c').strip()}'."
+            self.store.data.setdefault("settings", {})["city"] = found
+            self.store.save()
+            return f"OK, I'll use {found['name']} for the weather.\n" + (self.weather_text() or "")
+        m = self.weather_kw.match(text)
+        if not m:
+            return None
+        if m.group("c"):
+            try:
+                found = self.geocode(m.group("c").strip())
+            except Exception:
+                return "I couldn't reach the weather service."
+            if not found:
+                return f"I couldn't find a city called '{m.group('c').strip()}'."
+            return weather.today_text(found, self.fetch_weather) or "I couldn't reach the weather service."
+        return self.weather_text() or "I couldn't reach the weather service."
 
     # ------------------------------------------------ calendar + week
     @staticmethod
@@ -505,6 +554,7 @@ class UALPetBot(ChatbotBase):
         return ("Things I can do:\n"
                 "- load brief: I read your brief and propose deadlines\n"
                 "- what's due / ddl / this week: your deadlines\n"
+                "- weather / weather in <city> / set city <city>\n"
                 "- ask about your brief: word count, format, marking, late penalty...\n"
                 "- export calendar: deadlines into Apple/Google Calendar\n"
                 "- focus 25 / break / pause / stop: a small study timer\n"

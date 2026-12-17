@@ -11,9 +11,10 @@ import html
 import math
 import random
 import sys
+import threading
 from pathlib import Path
 
-from PyQt6.QtCore import QPoint, QPointF, QRectF, QSettings, Qt, QTimer
+from PyQt6.QtCore import QPoint, QPointF, QRectF, QSettings, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QCursor,
@@ -53,10 +54,10 @@ DOTS = (QRectF(154, 38, 14, 15), QRectF(154, 74, 14, 14))   # the two dots on th
 INK = QColor("#121212")
 
 PAD = 10
-BUBBLE_H = 70
+HEAD_H = 6             # a little air above her head
 TIMER_H = 34          # room under the pet for the little timer pill
 ART_W, ART_H = 174, 130
-WIN_W = 236            # window is a bit wider than she is, so the speech bubble has room
+WIN_W = 160            # a little wider than she is
 
 
 MENU_STYLE = """
@@ -84,6 +85,7 @@ class ChatDialog(QDialog):
     """Small black-and-white chat card. The pet docks it beside herself so it never covers her."""
 
     W, H = 360, 200
+    weather_ready = pyqtSignal(str)
 
     def __init__(self, bot: UALPetBot, parent=None):
         super().__init__(parent)
@@ -123,7 +125,9 @@ class ChatDialog(QDialog):
         self.input.returnPressed.connect(self.send_message)
 
         self.bot.pick_file = self._pick_file      # so typing 'load brief' opens the file chooser
-        self.append("FeiFei", "Hi! Say 'load brief' or press the button, and I'll learn your deadlines.")
+        self.append("FeiFei", bot.opening_message())
+        self.weather_ready.connect(lambda t: t and self.append("FeiFei", t))
+        threading.Thread(target=lambda: self.weather_ready.emit(bot.weather_text() or ""), daemon=True).start()
 
     def append(self, who: str, text: str):
         body = html.escape(text).replace(chr(10), "<br>")
@@ -188,9 +192,6 @@ class FeiFeiPet(QWidget):
         self._next_blink = random.randint(60, 150)
         self._happy = 0                      # frames of happy squint left
         self._look = [0.0, 0.0]              # where the eyes are looking, in art units
-        self._bubble_text = ""
-        self._bubble_timer = QTimer(self, singleShot=True)
-        self._bubble_timer.timeout.connect(self._hide_bubble)
 
         self._drag_pos: QPoint | None = None
         self._raw = QPoint(0, 0)
@@ -206,7 +207,7 @@ class FeiFeiPet(QWidget):
         self.move(max(area.left(), min(x, area.right() - self.width())), 200)
         if self._docked:
             self.move(self.x(), self._snap_y())
-        self.say(self.bot.startup_message(), 8000)
+        QTimer.singleShot(500, self.show_chat)       # greeting (how to start, what is due, the weather) opens in the chat card
         QTimer.singleShot(700, self._report_position)
 
     # ------------------------------------------------------------------ layout
@@ -216,7 +217,7 @@ class FeiFeiPet(QWidget):
 
     def _art_y(self) -> float:
         """Where the pet's top edge is inside the window. When docked, the timer pill sits above her head."""
-        return PAD + BUBBLE_H + (TIMER_H if self._docked else 0)
+        return PAD + HEAD_H + (TIMER_H if self._docked else 0)
 
     def _relayout(self):
         bottom = 6 if self._docked else TIMER_H + PAD
@@ -246,17 +247,6 @@ class FeiFeiPet(QWidget):
               f"free-bottom={free.bottom() + 1} window-top={self.y()} window-bottom={self.y() + self.height()}")
 
     # ------------------------------------------------------------------ speech
-    def say(self, text: str, ms: int = 6000):
-        text = text.strip()
-        self._bubble_text = text if len(text) <= 90 else text[:87] + "…"
-        self._bubble_timer.start(ms)
-        self.update()
-
-    def _hide_bubble(self):
-        self._bubble_text = ""
-        self.update()
-
-    # --------------------------------------------------------------- animation
     def _tick(self):
         self._t += 1
         if self._blink:
@@ -272,11 +262,12 @@ class FeiFeiPet(QWidget):
         ev = self.bot.poll_focus()
         if ev:
             kind, msg = ev
-            self.say(msg, 10000 if kind != "one_minute" else 5000)
             if kind != "one_minute":
                 self._happy = 70
-            if self.chat_dialog is not None and self.chat_dialog.isVisible():
-                self.chat_dialog.append("FeiFei", msg)
+                self.show_chat()                         # the finished timer is announced in the chat card
+            elif self.chat_dialog is None:
+                self.show_chat()
+            self.chat_dialog.append("FeiFei", msg)
 
         if self._docked and self._t % 30 == 0 and self._drag_pos is None:
             area = self._area()                      # the Dock may have been resized, hidden or moved to another screen
@@ -303,9 +294,6 @@ class FeiFeiPet(QWidget):
     def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if self._bubble_text:
-            self._paint_bubble(p)
-
         bob = math.sin(self._t / 18) * (0.8 if self.bot.focus.mode == "focus" and not self.bot.focus.paused else 2.5)
         p.translate(self._ox, self._art_y() + bob)
         p.scale(SCALE, SCALE)
@@ -351,12 +339,15 @@ class FeiFeiPet(QWidget):
         f = self.bot.focus
         w, h = 118.0, 26.0
         x = self._ox + 74 * SCALE - w / 2
-        y = PAD + BUBBLE_H + 4 if self._docked else self._art_y() + self._pet_h + 8
+        y = PAD + HEAD_H + 4 if self._docked else self._art_y() + self._pet_h + 8
         pill = QPainterPath()
         pill.addRoundedRect(QRectF(x, y, w, h), h / 2, h / 2)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(INK)
+        flash = f.mode == "focus" and not f.paused and f.remaining() <= 60 and (self._t // 12) % 2 == 0
+        p.setBrush(QColor("#ffffff") if flash else INK)          # the pill blinks in the last minute
+        p.setPen(QPen(INK, 1.5) if flash else Qt.PenStyle.NoPen)
         p.drawPath(pill)
+        p.setPen(Qt.PenStyle.NoPen)
         p.save()
         p.setClipPath(pill)
         p.setBrush(QColor(255, 255, 255, 46))
@@ -368,7 +359,7 @@ class FeiFeiPet(QWidget):
         small.setPointSizeF(7.5)
         small.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.1)
         p.setFont(small)
-        p.setPen(QColor("#bdbdbd"))
+        p.setPen(QColor("#555555") if flash else QColor("#bdbdbd"))
         p.drawText(QRectF(x + 12, y, 52, h), label, QTextOption(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft))
 
         big = QFont("Menlo")
@@ -376,31 +367,8 @@ class FeiFeiPet(QWidget):
         big.setPointSizeF(11.5)
         big.setBold(True)
         p.setFont(big)
-        p.setPen(QColor("#ffffff") if not f.paused else QColor("#8a8a8a"))
+        p.setPen(INK if flash else (QColor("#ffffff") if not f.paused else QColor("#8a8a8a")))
         p.drawText(QRectF(x, y, w - 12, h), f.label(), QTextOption(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight))
-
-    def _paint_bubble(self, p: QPainter):
-        rect = QRectF(PAD, PAD, self.width() - 2 * PAD, BUBBLE_H - 16)
-        body = QPainterPath()
-        body.addRoundedRect(rect, 14, 14)
-        tip_x = self._ox + 74 * SCALE
-        tail = QPainterPath()
-        tail.addPolygon(QPolygonF([
-            QPointF(tip_x - 7, rect.bottom() - 1),
-            QPointF(tip_x + 7, rect.bottom() - 1),
-            QPointF(tip_x, rect.bottom() + 9),
-        ]))
-        p.setPen(QPen(INK, 1.5))
-        p.setBrush(QColor(255, 255, 255, 245))
-        p.drawPath(body.united(tail))
-
-        font = QFont()
-        font.setPointSizeF(9.5)
-        p.setFont(font)
-        p.setPen(INK)
-        opt = QTextOption(Qt.AlignmentFlag.AlignCenter)
-        opt.setWrapMode(QTextOption.WrapMode.WordWrap)
-        p.drawText(rect.adjusted(10, 4, -10, -4), self._bubble_text, opt)
 
     # ------------------------------------------------------------------- mouse
     def mousePressEvent(self, event):
@@ -462,10 +430,9 @@ class FeiFeiPet(QWidget):
     def _run(self, command: str):
         """Same as typing the command in the chat."""
         reply = self.bot.generate_response(command)
-        self.say(reply.splitlines()[0], 4000)
-        if self.chat_dialog is not None and self.chat_dialog.isVisible():
-            self.chat_dialog.append("You", command)
-            self.chat_dialog.append("FeiFei", reply)
+        self.show_chat()
+        self.chat_dialog.append("You", command)
+        self.chat_dialog.append("FeiFei", reply)
 
     def _dock_chat(self):
         for dlg in (self.chat_dialog, self.picker):
@@ -478,7 +445,7 @@ class FeiFeiPet(QWidget):
         area = self._area()
         fw, fh = dlg.frameGeometry().width(), dlg.frameGeometry().height()
         # first choice: above her head, centred (she lives at the bottom of the screen, so the space above is free)
-        y = self.y() + PAD + BUBBLE_H - fh
+        y = self.y() + PAD + HEAD_H - fh
         if y >= area.top():
             x = max(area.left(), min(geo.center().x() - fw // 2, area.right() - fw))
             dlg.move(x, y)
@@ -504,11 +471,11 @@ class FeiFeiPet(QWidget):
         self.picker.raise_()
         self.picker.activateWindow()
 
-    def open_chat(self):
+    def show_chat(self):
+        """Make sure the chat card is open above her (never closes it)."""
         if self.chat_dialog is None:
             self.chat_dialog = ChatDialog(self.bot, self)
-        if self.chat_dialog.isVisible():          # click again = tuck the chat away
-            self.chat_dialog.hide()
+        if self.chat_dialog.isVisible():
             return
         if self.picker is not None:
             self.picker.hide()
@@ -517,6 +484,12 @@ class FeiFeiPet(QWidget):
         self.chat_dialog.raise_()
         self.chat_dialog.activateWindow()
         self.chat_dialog.input.setFocus()
+
+    def open_chat(self):
+        if self.chat_dialog is not None and self.chat_dialog.isVisible():   # click again = tuck the chat away
+            self.chat_dialog.hide()
+        else:
+            self.show_chat()
 
 
 def main():
