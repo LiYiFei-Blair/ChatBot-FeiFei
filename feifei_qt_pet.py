@@ -68,7 +68,7 @@ QMenu::separator { height: 1px; background: #3a3a3a; margin: 5px 10px; }
 
 CHAT_STYLE = """
 QDialog { background: #f4f4f2; }
-QTextEdit { background: #ffffff; border: 1.5px solid #121212; border-radius: 14px;
+QTextEdit { background: #ffffff; border: 1.5px solid #121212; border-radius: 12px;
             padding: 6px; font-size: 12px; color: #121212; }
 QLineEdit { background: #ffffff; border: 1.5px solid #121212; border-radius: 12px;
             padding: 5px 9px; font-size: 12px; color: #121212; }
@@ -83,7 +83,7 @@ QPushButton#ghost:hover { background: #e8e8e6; }
 class ChatDialog(QDialog):
     """Small black-and-white chat card. The pet docks it beside herself so it never covers her."""
 
-    W, H = 270, 340
+    W, H = 360, 200
 
     def __init__(self, bot: UALPetBot, parent=None):
         super().__init__(parent)
@@ -106,15 +106,16 @@ class ChatDialog(QDialog):
         self.load_btn.setObjectName("ghost")
 
         row = QHBoxLayout()
-        row.addWidget(self.input)
+        row.setSpacing(6)
+        row.addWidget(self.input, 1)
         row.addWidget(self.send_btn)
+        row.addWidget(self.load_btn)
 
         layout = QVBoxLayout()
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(6)
         layout.addWidget(self.chat_area)
         layout.addLayout(row)
-        layout.addWidget(self.load_btn)
         self.setLayout(layout)
 
         self.send_btn.clicked.connect(self.send_message)
@@ -472,16 +473,22 @@ class FeiFeiPet(QWidget):
                 self._place_beside(dlg)
 
     def _place_beside(self, dlg):
-        """Put a card beside the pet (right side, or left if there is no room)."""
+        """Put a card above the pet's head (or beside her if there is no room above)."""
         geo = self.frameGeometry()
         area = self._area()
+        fw, fh = dlg.frameGeometry().width(), dlg.frameGeometry().height()
+        # first choice: above her head, centred (she lives at the bottom of the screen, so the space above is free)
+        y = self.y() + PAD + BUBBLE_H - fh
+        if y >= area.top():
+            x = max(area.left(), min(geo.center().x() - fw // 2, area.right() - fw))
+            dlg.move(x, y)
+            return
+        # no room above (she was lifted to the top of the screen): beside her instead
         x = geo.right() + 8
-        if x + dlg.width() > area.right():
-            x = geo.left() - dlg.width() - 8
-        x = max(area.left(), min(x, area.right() - dlg.width()))
-        y = geo.bottom() - dlg.height()
-        y = max(area.top(), min(y, area.bottom() - dlg.height()))
-        dlg.move(x, y)
+        if x + fw > area.right():
+            x = geo.left() - fw - 8
+        x = max(area.left(), min(x, area.right() - fw))
+        dlg.move(x, max(area.top(), min(geo.bottom() - fh, area.bottom() - fh)))
 
     def open_picker(self):
         if self.picker is None:
