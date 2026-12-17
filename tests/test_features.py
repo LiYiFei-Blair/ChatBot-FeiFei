@@ -1,0 +1,107 @@
+"""Tests for: asking the brief, calendar export, this-week digest, focus timer."""
+import sys, tempfile
+from datetime import date
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from ual_pet_bot import UALPetBot
+from calendar_export import build_ics
+from focus_timer import FocusTimer
+
+S = Path(__file__).parent / "samples"
+tmp = Path(tempfile.mkdtemp())
+
+
+class Clock:
+    t = 1000.0
+    def __call__(self): return self.t
+
+
+clock = Clock()
+store = tmp / "term.json"
+
+
+def make(today=date(2027, 1, 20)):
+    b = UALPetBot(store_path=store, use_llm=False, today=today, focus_clock=clock, export_dir=tmp)
+    b.opened = []
+    b.open_file = lambda p: b.opened.append(p) or True
+    return b
+
+
+bot = make()
+say = bot.generate_response
+
+# ---- ask your brief --------------------------------------------------------------
+assert "read a brief" in say("ask: what's the word count")            # nothing loaded yet
+assert "tilts" in say("blah blah") or "not sure" in say("blah blah")  # normal chat is untouched
+r = say(f"load brief {S/'brief_D_requirements.txt'}"); assert "possible deadline" in r and "ask me questions" in r
+r = say("what's the word count?"); assert "3,000 words" in r and "quoted" in r
+r = say("how is it marked"); assert "30%" in r and "40%" in r
+r = say("what happens if I'm late"); assert "capped at 40%" in r
+r = say("individual or group?"); assert "individual project" in r
+r = say("what referencing style do I use"); assert "Harvard" in r
+r = say("who is the prime minister of france"); assert "couldn't find" in r or "tilts" in r or "not sure" in r
+r = say("what's due"); assert "Coming up" not in r or "quoted" not in r   # deadline question is not hijacked
+r = say("keep all"); assert "Saved 1" in r and "keep the brief's text" in r
+bot2 = make()                                                          # new session: text was kept on disk
+assert "3,000 words" in bot2.generate_response("what's the word count")
+bot2.generate_response("forget my term")
+assert not store.exists() and not store.with_name(store.stem + "_briefs.json").exists()
+assert "read a brief" in make().generate_response("ask: word count")
+
+# ---- calendar ----------------------------------------------------------------------
+bot = make(); say = bot.generate_response
+say(f"load brief {S/'brief_D_requirements.txt'}"); say("keep all")
+say(f"load brief {S/'brief_C_portfolio.txt'}"); say("course: Portfolio"); say("none")
+items = [it for _, _, it in bot.store.upcoming(date(2027, 1, 20))]
+assert len(items) == 1
+ics = build_ics(items, date(2027, 1, 20))
+assert ics.startswith("BEGIN:VCALENDAR\r\n") and ics.endswith("END:VCALENDAR\r\n")
+assert ics.count("BEGIN:VEVENT") == 1 and ics.count("BEGIN:VALARM") == 2
+assert "DTSTART:20270205T140000" in ics and "TRIGGER:-PT1H" in ics
+assert all(len(l.encode()) <= 75 for l in ics.split("\r\n"))
+allday = build_ics([{"course": "X, Y; Z", "task": "line1\nline2", "due": "2027-02-01", "time": None, "source": {}}], date(2027, 1, 1))
+assert "DTSTART;VALUE=DATE:20270201" in allday and "DTEND;VALUE=DATE:20270202" in allday
+assert "SUMMARY:DUE: X\\, Y\\; Z" in allday and "TRIGGER:-PT15H" in allday and "line1\\nline2" in allday
+past = build_ics([{"course": "Old", "task": "", "due": "2020-01-01", "time": None, "source": {}}], date(2027, 1, 1))
+assert "BEGIN:VEVENT" not in past
+r = say("export calendar"); assert "Exported 1 deadline" in r
+assert (tmp / "FeiFei-deadlines.ics").exists() and bot.opened
+assert "Exported" in say("add to calendar")
+empty = UALPetBot(store_path=tmp / "none.json", use_llm=False, export_dir=tmp)
+assert "no upcoming deadlines" in empty.generate_response("export calendar")
+
+# ---- this week ----------------------------------------------------------------------
+bot = make(date(2027, 2, 1)); r = bot.generate_response("what's on this week"); assert "Next 7 days" in r and "Interactive" in r
+assert "New week" in bot.startup_message()                              # 1 Feb 2027 is a Monday
+assert "Nothing is due" in make(date(2027, 1, 1)).generate_response("this week")
+
+# ---- focus timer ----------------------------------------------------------------------
+t = FocusTimer(clock); t.start(25)
+assert t.mode == "focus" and t.label() == "25:00" and t.progress() == 0
+clock.t += 600; assert t.label() == "15:00" and abs(t.progress() - 0.4) < 1e-6
+t.pause(); clock.t += 9999; assert t.label() == "15:00" and t.poll() is None
+t.resume(); clock.t += 840; assert t.poll() == "one_minute" and t.poll() is None
+clock.t += 61; assert t.poll() == "focus_done" and t.mode == "idle" and t.poll() is None
+
+bot = make(); say = bot.generate_response
+assert say("stop")  # idle: ordinary chat, no crash
+r = say("focus 25"); assert "Focus 25 min started" in r and bot.focus.mode == "focus"
+clock.t += 300; assert "20:00 left" in say("how long left?")
+assert "Paused" in say("pause") and bot.focus.paused
+clock.t += 5000; assert "20:00 left" in say("timer")
+assert "Back to it" in say("resume")
+clock.t += 20 * 60 - 55
+assert bot.poll_focus()[0] == "one_minute"
+clock.t += 56
+ev = bot.poll_focus(); assert ev[0] == "focus_done" and "session 1" in ev[1] and bot.focus.mode == "idle"
+assert "Break for 5 min" in say("break") and bot.focus.mode == "break"
+clock.t += 301; assert bot.poll_focus()[0] == "break_done"
+say("focus 10"); clock.t += 601
+assert "session 2" in say("hello there")                                # finished while nobody was looking
+say("study 30"); assert "Timer stopped" in say("stop timer") and not bot.focus.running
+assert "No timer is running" in say("how long is left")
+say("focus 999"); assert bot.focus.total == 180 * 60
+say("focus 0"); assert bot.focus.total == 60
+assert make().store.data["settings"]["focus_sessions"]["2027-01-20"] == 2
+print("features OK")

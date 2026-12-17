@@ -13,13 +13,19 @@ from __future__ import annotations
 import json
 import random
 import re
+import os
+import subprocess
+import sys
 import threading
 import webbrowser
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from chatbot_base import ChatbotBase
 from brief_reader import course_title_guess, find_candidates, read_pages
+import brief_qa
+from calendar_export import build_ics
+from focus_timer import FocusTimer
 from replies import NEGATIVE_REPLIES, PERSONA, POSITIVE_REPLIES
 from term_store import DEFAULT_PATH, TermStore
 
@@ -43,7 +49,8 @@ def _load_json(name: str):
 
 
 class UALPetBot(ChatbotBase):
-    def __init__(self, name="FeiFei", device="cpu", store_path=DEFAULT_PATH, use_llm=True, today: date | None = None):
+    def __init__(self, name="FeiFei", device="cpu", store_path=DEFAULT_PATH, use_llm=True, today: date | None = None,
+                 focus_clock=None, export_dir=None):
         super().__init__(name)
         self.device = device
         self.today = today  # tests can fix the date; None means the real date
@@ -51,6 +58,10 @@ class UALPetBot(ChatbotBase):
         self.links = _load_json("links.json")
         self.guide = _load_json("guide.json")
         self.pick_file = None  # the window sets this to a file chooser; the terminal leaves it empty
+        self.session_briefs: list[dict] = []     # briefs read this session (kept on disk only once confirmed)
+        self.focus = FocusTimer(focus_clock) if focus_clock else FocusTimer()
+        self.export_dir = Path(export_dir) if export_dir else (Path.home() / "Downloads")
+        self.open_file = self._open_with_system  # tests replace this so nothing really opens
 
         self.analyzer = SentimentIntensityAnalyzer() if SentimentIntensityAnalyzer else None
         self.persona = PERSONA
@@ -58,7 +69,7 @@ class UALPetBot(ChatbotBase):
         self.negative_replies = NEGATIVE_REPLIES
 
         self.stress_kw = re.compile(r"\b(stress|stressed|anxious|panic|overwhelmed)\b", re.I)
-        self.deadline_kw = re.compile(r"\b(deadlines?|due|submit|assignments?|homework|what'?s due)\b", re.I)
+        self.deadline_kw = re.compile(r"\b(deadlines?|ddls?|due|dues|due dates?|submit|submission|assignments?|homework|what'?s due|what'?s next|coming up)\b", re.I)
         self.timetable_kw = re.compile(r"\b(timetable|schedule|classes)\b", re.I)
         self.idea_kw = re.compile(r"\b(idea|inspiration|suggest)\b", re.I)
         self.remind_on_kw = re.compile(r"(remind me daily|daily reminder)", re.I)
@@ -67,6 +78,17 @@ class UALPetBot(ChatbotBase):
         self.forget_kw = re.compile(r"\b(forget|delete|clear)\b.*\b(term|data|everything|deadlines)\b", re.I)
         self.others_kw = re.compile(r"\bshow others?\b", re.I)
         self.colleges_kw = re.compile(r"\b(colleges?|institutes?|about ual|what is ual)\b", re.I)
+        self.greet_kw = re.compile(r"^\s*(hi|hello|hey|yo|good\s+(morning|afternoon|evening))\b[\s!.]*$", re.I)
+        self.help_kw = re.compile(r"^\s*(help|what can you do\??|commands?|\?)\s*$", re.I)
+        self.focus_start_kw = re.compile(
+            r"^\s*(?:start\s+)?(?:a\s+)?(?:focus|study|pomodoro|timer)\b(?:\s+(?:for\s+)?(?P<m>\d{1,3}))?(?:\s*(?:min|mins|minutes?))?\s*$", re.I)
+        self.break_kw = re.compile(r"^\s*(?:take\s+a\s+)?break(?:\s+(?P<m>\d{1,2}))?(?:\s*(?:min|mins|minutes?))?\s*$", re.I)
+        self.stop_timer_kw = re.compile(r"^\s*(?:stop|cancel|end)\s*(?:the\s+|my\s+)?(?:focus|timer|break)?\s*$", re.I)
+        self.pause_kw = re.compile(r"^\s*pause(?:\s+(?:focus|timer))?\s*$", re.I)
+        self.resume_kw = re.compile(r"^\s*(?:resume|continue)(?:\s+(?:focus|timer))?\s*$", re.I)
+        self.left_kw = re.compile(r"(how (?:long|much time)|time left|\bleft\b\??$)", re.I)
+        self.calendar_kw = re.compile(r"\b(?:export|add|send|save|download)\b.*\b(?:calendar|ics)\b|^\s*(?:calendar|ics)\s*$", re.I)
+        self.week_kw = re.compile(r"\b(this week|week ahead|weekly|digest)\b", re.I)
         self.about_kw = re.compile(r"\babout\s+(?P<who>.+)$", re.I)
 
         self.pending = None  # a proposed list waiting for the student's yes or no
@@ -93,6 +115,8 @@ class UALPetBot(ChatbotBase):
 
     def startup_message(self) -> str:
         """What the pet says when it wakes up."""
+        if self._today().weekday() == 0 and self.store.upcoming(self._today(), within_days=7):
+            return self.week_text(short=True)
         soon = self.check_deadlines()
         if soon:
             return soon[0] + (f" (+{len(soon) - 1} more)" if len(soon) > 1 else "")
@@ -120,14 +144,15 @@ class UALPetBot(ChatbotBase):
             text = text.split(".")[0] + "."
         if "?" in text:
             text = text.split("?")[0]
-        return text.strip()
+        return text.strip().strip("\"'“”‘’").strip()
 
     def _fallback_chat(self, mood: str) -> str:
         if mood == "positive":
             return random.choice(self.positive_replies)
         if mood == "negative":
             return random.choice(self.negative_replies)
-        return "FeiFei tilts its head... tell me more!"
+        return ("FeiFei tilts its head... I'm not sure what you mean. "
+                "Try 'what's due', 'open library', 'about <college>' or 'help'.")
 
     def generate_chat_reply(self, user_text: str) -> str:
         score = self.sentiment(user_text)
@@ -194,10 +219,13 @@ class UALPetBot(ChatbotBase):
             return str(e)
         if not any(t.strip() for _, t in pages):
             return "I opened the file but found no text in it. It may be a scanned image, which I can't read yet."
-        cands = find_candidates(pages, self._today(), Path(path_text).name)
+        fname = Path(path_text).name
+        cands = find_candidates(pages, self._today(), fname)
         deadlines = [c for c in cands if c.kind == "deadline"]
         others = [c for c in cands if c.kind == "other"]
         course = course_title_guess(pages, path_text)
+        self.session_briefs = [x for x in self.session_briefs if x["file"] != fname]
+        self.session_briefs.append({"file": fname, "course": course, "pages": pages})
         if not deadlines:
             self.pending = None
             extra = f" I did see {len(others)} other date(s); say 'show others' to look." if others else ""
@@ -211,7 +239,8 @@ class UALPetBot(ChatbotBase):
             guess = " [year guessed, please check]" if c.year_guessed else ""
             lines.append(f"{i}. {c.label()}{guess}\n   {page}: \"{c.sentence[:110]}\"")
         lines.append("I only remember what you confirm. Say 'keep all', 'keep 1 3' or 'none'. "
-                     "To rename the course say 'course: <name>'.")
+                     "To rename the course say 'course: <name>'. You can already ask me questions about this brief, "
+                     "e.g. 'what's the word count?'.")
         if others:
             lines.append(f"({len(others)} other date(s) ignored, e.g. releases and feedback. Say 'show others' to see them.)")
         return "\n".join(lines)
@@ -244,7 +273,14 @@ class UALPetBot(ChatbotBase):
         self.pending = None
         skipped = len(picks) - added
         extra = f" ({skipped} already known.)" if skipped else ""
-        return f"Saved {added} deadline(s) for {pend['course']}.{extra}\n" + self.upcoming_text()
+        kept = ""
+        for sb in self.session_briefs:
+            if sb["course"] == pend["course"] or len(self.session_briefs) == 1 or sb is self.session_briefs[-1]:
+                self.store.add_brief(sb["file"], pend["course"], sb["pages"])
+                kept = (" I also keep the brief's text on this computer so you can ask about it. "
+                        "'forget my term' deletes it.")
+                break
+        return f"Saved {added} deadline(s) for {pend['course']}.{extra}{kept}\n" + self.upcoming_text()
 
     def _show_others(self) -> str:
         pend = self.pending
@@ -290,6 +326,11 @@ class UALPetBot(ChatbotBase):
         return "Conversation ended."
 
     def generate_response(self, text: str):
+        done = self.poll_focus()                       # a timer that finished while nobody was looking
+        reply = self._respond(text)
+        return f"{done[1]}\n\n{reply}" if done else reply
+
+    def _respond(self, text: str):
         if re.fullmatch(r"(bye|quit|exit|goodbye)", text.lower()):
             return self.farewell()
 
@@ -314,6 +355,17 @@ class UALPetBot(ChatbotBase):
         if self.remind_off_kw.search(text):
             self.store.daily_reminder = False
             return "FeiFei puts away the reminder wand"
+
+        for handler in (self.focus_reply, self.calendar_reply, self.week_reply, self.brief_reply):
+            r = handler(text)
+            if r is not None:
+                return r
+
+        if self.help_kw.search(text):
+            return self.help_text()
+
+        if self.greet_kw.search(text):
+            return self.greet_reply()
 
         score = self.sentiment(text)
         if score < -0.4 or self.stress_kw.search(text):
@@ -341,6 +393,133 @@ class UALPetBot(ChatbotBase):
         reply = self.idea_reply(text) if self.idea_kw.search(text) else self.generate_chat_reply(text)
         warns = self.check_deadlines() if self.daily_reminder else []
         return reply + ("\n\nFeiFei Reminder:\n" + "\n".join(warns) if warns else "")
+
+    # ------------------------------------------------- ask your brief
+    def all_briefs(self) -> list[dict]:
+        seen = {b["file"] for b in self.session_briefs}
+        return self.session_briefs + [b for b in self.store.briefs() if b["file"] not in seen]
+
+    def brief_reply(self, text: str):
+        if not brief_qa.looks_like_question(text):
+            return None
+        briefs = self.all_briefs()
+        if not briefs:
+            return ("I haven't read a brief yet. Say 'load brief' first, then ask me things like "
+                    "'what's the word count?'") if brief_qa.ASK_PREFIX.match(text) else None
+        return brief_qa.answer(text, briefs)
+
+    # ------------------------------------------------ calendar + week
+    @staticmethod
+    def _open_with_system(path: Path) -> bool:
+        try:
+            if sys.platform == "darwin":
+                subprocess.run(["open", str(path)], check=True, timeout=10)
+            elif sys.platform.startswith("win"):
+                os.startfile(str(path))  # type: ignore[attr-defined]
+            else:
+                subprocess.run(["xdg-open", str(path)], check=True, timeout=10)
+            return True
+        except Exception:
+            return False
+
+    def calendar_reply(self, text: str):
+        if not self.calendar_kw.search(text):
+            return None
+        items = [it for _, _, it in self.store.upcoming(self._today())]
+        if not items:
+            return "I have no upcoming deadlines to export yet. Load a brief and confirm some first."
+        folder = self.export_dir if self.export_dir.exists() else Path.home()
+        path = folder / "FeiFei-deadlines.ics"
+        try:
+            path.write_text(build_ics(items, self._today()), encoding="utf-8", newline="")
+        except OSError as e:
+            return f"I couldn't write the calendar file: {e}"
+        opened = self.open_file(path)
+        tail = (" I've opened it, so your calendar app should ask to add them."
+                if opened else " Double-click it to add them to your calendar.")
+        return (f"Exported {len(items)} deadline(s) to {path}.{tail} "
+                "Each has an alert the day before and on the day.")
+
+    def week_text(self, short: bool = False) -> str:
+        rows = self.store.upcoming(self._today(), within_days=7)
+        if not rows:
+            return "Nothing is due in the next 7 days." if not short else "Hi! Nothing due this week."
+        if short:
+            left, due, it = rows[0]
+            more = f" (+{len(rows) - 1} more)" if len(rows) > 1 else ""
+            return f"New week! {len(rows)} deadline(s) in the next 7 days. First: {it['course']} {self._when(left)}.{more}"
+        return "Next 7 days:\n" + "\n".join(self._row(*r) for r in rows)
+
+    def week_reply(self, text: str):
+        return self.week_text() if self.week_kw.search(text) else None
+
+    # ---------------------------------------------------- focus timer
+    def focus_reply(self, text: str):
+        f = self.focus
+        m = self.focus_start_kw.match(text)
+        if m:
+            if m.group("m") is None and f.running and text.strip().lower().startswith("timer"):
+                return self._focus_status()
+            minutes = max(1, min(180, int(m.group("m") or 25)))
+            f.start(minutes, "focus")
+            return f"Focus {minutes} min started. I'll stay quiet and watch the clock. Say 'stop' to cancel, 'pause' to pause."
+        m = self.break_kw.match(text)
+        if m:
+            minutes = max(1, min(60, int(m.group("m") or 5)))
+            f.start(minutes, "break")
+            return f"Break for {minutes} min. Stretch, drink some water!"
+        if f.running:
+            if self.stop_timer_kw.match(text):
+                f.stop()
+                return "Timer stopped."
+            if self.pause_kw.match(text):
+                f.pause()
+                return f"Paused with {f.label()} left. Say 'resume' when you're back."
+            if self.resume_kw.match(text):
+                f.resume()
+                return f"Back to it! {f.label()} left."
+            if self.left_kw.search(text):
+                return self._focus_status()
+        elif self.left_kw.search(text) and re.search(r"how (?:long|much time)|time left", text, re.I):
+            return "No timer is running. Say 'focus 25' to start one."
+        return None
+
+    def _focus_status(self) -> str:
+        f = self.focus
+        state = "paused" if f.paused else f.mode
+        return f"{f.label()} left ({state})."
+
+    def poll_focus(self):
+        """Returns (event, message) once when something happens to the timer, else None."""
+        ev = self.focus.poll()
+        if ev == "one_minute":
+            return ev, "One minute left!"
+        if ev == "focus_done":
+            n = self.store.add_focus_session(self._today())
+            return ev, f"Time's up! That's focus session {n} today. Take a break: say 'break' (5 min)."
+        if ev == "break_done":
+            return ev, "Break's over. Ready for another? Say 'focus 25'."
+        return None
+
+    def help_text(self) -> str:
+        return ("Things I can do:\n"
+                "- load brief: I read your brief and propose deadlines\n"
+                "- what's due / ddl / this week: your deadlines\n"
+                "- ask about your brief: word count, format, marking, late penalty...\n"
+                "- export calendar: deadlines into Apple/Google Calendar\n"
+                "- focus 25 / break / pause / stop: a small study timer\n"
+                "- open library / moodle / portal / github / slack\n"
+                "- about <college or institute>\n"
+                "- remind me daily / stop reminders\n"
+                "- forget my term")
+
+    def greet_reply(self) -> str:
+        soon = self.check_deadlines()
+        if soon:
+            return "Hi!\n\nFeiFei Reminder:\n" + "\n".join(soon)
+        if not self.store.has_items():
+            return "Hi! Press 'Load brief' and I'll learn your deadlines."
+        return "Hi! Nothing due this week. Ask 'what's due' to see what's coming."
 
     def idea_reply(self, text: str) -> str:
         return self.generate_chat_reply(text + " (I need inspiration)")

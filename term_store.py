@@ -14,6 +14,7 @@ DEFAULT_PATH = Path(__file__).parent / "term_data.json"
 class TermStore:
     def __init__(self, path: str | Path = DEFAULT_PATH):
         self.path = Path(path)
+        self.briefs_path = self.path.with_name(self.path.stem + "_briefs.json")
         self.data = {"items": [], "timetable": {}, "settings": {}}
         if self.path.exists():
             try:
@@ -47,8 +48,31 @@ class TermStore:
     def forget(self):
         """Delete everything the pet knows about the student's term."""
         self.data = {"items": [], "timetable": {}, "settings": {}}
-        if self.path.exists():
-            self.path.unlink()
+        for p in (self.path, self.briefs_path):
+            if p.exists():
+                p.unlink()
+
+    # -- brief text (so the student can ask questions about it) -----------
+    def briefs(self) -> list[dict]:
+        try:
+            return json.loads(self.briefs_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+
+    def add_brief(self, file: str, course: str, pages) -> None:
+        """Keep the text of a brief the student confirmed, on this computer only."""
+        keep = [b for b in self.briefs() if b["file"] != file]
+        keep.append({"file": file, "course": course, "pages": [[p, t] for p, t in pages]})
+        tmp = self.briefs_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(keep, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.briefs_path)
+
+    # -- focus sessions ---------------------------------------------------
+    def add_focus_session(self, day: date) -> int:
+        log = self.data.setdefault("settings", {}).setdefault("focus_sessions", {})
+        log[day.isoformat()] = log.get(day.isoformat(), 0) + 1
+        self.save()
+        return log[day.isoformat()]
 
     # -- reading --------------------------------------------------------
     def upcoming(self, today: date | None = None, within_days: int | None = None):

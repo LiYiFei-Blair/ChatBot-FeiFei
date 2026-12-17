@@ -3,7 +3,9 @@
 The character is drawn with vector shapes, not a bitmap, so it stays sharp on Retina screens
 at any size. Change SCALE to make her bigger or smaller.
 
-Click her to chat. Drag her to move her. Right-click for the menu (Chat, Quit).
+Click her to chat. Drag her to move her. Right-click for the menu (Chat, focus timer, Quit).
+Type "focus 25", or right-click > Set timer... (a scroll wheel), and a small timer appears.
+She stands on the edge of the Dock; drag her sideways to move her along it. Right-click > Sit on the Dock lifts her off.
 """
 import html
 import math
@@ -11,7 +13,7 @@ import random
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
+from PyQt6.QtCore import QPoint, QPointF, QRectF, QSettings, Qt, QTimer
 from PyQt6.QtGui import (
     QColor,
     QCursor,
@@ -36,10 +38,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from feifei_widgets import TimerPicker
 from ual_pet_bot import UALPetBot
 
 # --- the character, drawn in a 174 x 130 box (traced from the original Figma design) ----------
-SCALE = 1.3
+SCALE = 0.8
 BODY = QRectF(0, 0, 148, 124)               # black oval
 SCREEN = QRectF(21, 29, 103, 53)            # white face screen
 EYES = ((49, 52), (95, 52))                 # eye centres
@@ -49,19 +52,28 @@ BLUSH_RIGHT = ((105, 73), (109, 73), (113, 73))
 DOTS = (QRectF(154, 38, 14, 15), QRectF(154, 74, 14, 14))   # the two dots on the right
 INK = QColor("#121212")
 
-PAD = 14
-BUBBLE_H = 78
+PAD = 10
+BUBBLE_H = 70
+TIMER_H = 34          # room under the pet for the little timer pill
 ART_W, ART_H = 174, 130
+WIN_W = 236            # window is a bit wider than she is, so the speech bubble has room
 
+
+MENU_STYLE = """
+QMenu { background: #121212; color: #ffffff; border: 1px solid #3a3a3a; border-radius: 14px; padding: 6px; }
+QMenu::item { padding: 8px 22px 8px 16px; border-radius: 9px; font-size: 12px; background: transparent; }
+QMenu::item:selected { background: #ffffff; color: #121212; }
+QMenu::separator { height: 1px; background: #3a3a3a; margin: 5px 10px; }
+"""
 
 CHAT_STYLE = """
 QDialog { background: #f4f4f2; }
 QTextEdit { background: #ffffff; border: 1.5px solid #121212; border-radius: 14px;
-            padding: 8px; font-size: 13px; color: #121212; }
+            padding: 6px; font-size: 12px; color: #121212; }
 QLineEdit { background: #ffffff; border: 1.5px solid #121212; border-radius: 12px;
-            padding: 7px 10px; font-size: 13px; color: #121212; }
+            padding: 5px 9px; font-size: 12px; color: #121212; }
 QPushButton { background: #121212; color: #ffffff; border: none; border-radius: 12px;
-              padding: 8px 14px; font-size: 13px; }
+              padding: 6px 12px; font-size: 12px; }
 QPushButton:hover { background: #3a3a3a; }
 QPushButton#ghost { background: #ffffff; color: #121212; border: 1.5px solid #121212; }
 QPushButton#ghost:hover { background: #e8e8e6; }
@@ -71,7 +83,7 @@ QPushButton#ghost:hover { background: #e8e8e6; }
 class ChatDialog(QDialog):
     """Small black-and-white chat card. The pet docks it beside herself so it never covers her."""
 
-    W, H = 340, 440
+    W, H = 270, 340
 
     def __init__(self, bot: UALPetBot, parent=None):
         super().__init__(parent)
@@ -98,8 +110,8 @@ class ChatDialog(QDialog):
         row.addWidget(self.send_btn)
 
         layout = QVBoxLayout()
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(8)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(6)
         layout.addWidget(self.chat_area)
         layout.addLayout(row)
         layout.addWidget(self.load_btn)
@@ -109,22 +121,29 @@ class ChatDialog(QDialog):
         self.load_btn.clicked.connect(self.load_brief)
         self.input.returnPressed.connect(self.send_message)
 
+        self.bot.pick_file = self._pick_file      # so typing 'load brief' opens the file chooser
         self.append("FeiFei", "Hi! Say 'load brief' or press the button, and I'll learn your deadlines.")
 
     def append(self, who: str, text: str):
         body = html.escape(text).replace(chr(10), "<br>")
         if who == "You":
             self.chat_area.append(
-                f'<div align="right" style="margin:6px 0;"><span style="background-color:#121212;'
-                f'color:#ffffff;">&nbsp;{body}&nbsp;</span></div>')
+                f'<table width="100%" cellspacing="0" cellpadding="0" style="margin:6px 0;"><tr>'
+                f'<td width="25%"></td>'
+                f'<td align="right"><table cellspacing="0" cellpadding="7"><tr>'
+                f'<td bgcolor="#121212" style="color:#ffffff;">{body}</td></tr></table></td></tr></table>')
         else:
             self.chat_area.append(
                 f'<div style="margin:6px 0;"><b>FeiFei</b><br>{body}</div>')
 
-    def load_brief(self):
+    def _pick_file(self) -> str:
         path, _ = QFileDialog.getOpenFileName(
             self, "Choose an assessment brief or handbook", "",
             "Documents (*.pdf *.docx *.txt *.md)")
+        return path
+
+    def load_brief(self):
+        path = self._pick_file()
         if not path:
             return
         self.append("You", f"load brief ({Path(path).name})")
@@ -154,7 +173,9 @@ class FeiFeiPet(QWidget):
 
         self._pet_w = ART_W * SCALE
         self._pet_h = ART_H * SCALE
-        self.setFixedSize(int(self._pet_w + 2 * PAD), int(self._pet_h + BUBBLE_H + 2 * PAD))
+        self._settings = QSettings("FeiFei", "pet")
+        self._docked = True                      # she always starts standing on the Dock; the menu can lift her off
+        self._relayout()
 
         icon = Path(__file__).parent / "feifei.png"
         if icon.exists():
@@ -171,19 +192,62 @@ class FeiFeiPet(QWidget):
         self._bubble_timer.timeout.connect(self._hide_bubble)
 
         self._drag_pos: QPoint | None = None
+        self._raw = QPoint(0, 0)
         self.chat_dialog: ChatDialog | None = None
 
         self._ticker = QTimer(self)
         self._ticker.timeout.connect(self._tick)
         self._ticker.start(33)
 
-        self.move(200, 200)
+        self.picker: TimerPicker | None = None
+        area = self._area()
+        x = self._settings.value("x", area.right() - self.width() - 120, type=int)
+        self.move(max(area.left(), min(x, area.right() - self.width())), 200)
+        if self._docked:
+            self.move(self.x(), self._snap_y())
         self.say(self.bot.startup_message(), 8000)
+        QTimer.singleShot(700, self._report_position)
+
+    # ------------------------------------------------------------------ layout
+    def _area(self):
+        """The part of the screen that is free: it stops at the top of the Dock when the Dock is showing."""
+        return (self.screen() or QApplication.primaryScreen()).availableGeometry()
+
+    def _art_y(self) -> float:
+        """Where the pet's top edge is inside the window. When docked, the timer pill sits above her head."""
+        return PAD + BUBBLE_H + (TIMER_H if self._docked else 0)
+
+    def _relayout(self):
+        bottom = 6 if self._docked else TIMER_H + PAD
+        self._ox = (WIN_W - self._pet_w) / 2          # her left edge inside the window
+        self.setFixedSize(WIN_W, int(self._art_y() + self._pet_h + bottom))
+
+    def _snap_y(self) -> int:
+        """Window top so that her feet rest on the top edge of the Dock."""
+        return self._area().bottom() + 1 - self.height() + 3
+
+    def set_docked(self, on: bool):
+        if on == self._docked:
+            return
+        feet = self.y() + self._art_y()              # keep her where she is while the window changes shape
+        self._docked = on
+        self._relayout()
+        self.move(self.x(), int(feet - self._art_y()))
+        if on:
+            self.move(self.x(), self._snap_y())
+        self._dock_chat()
+
+    def _report_position(self):
+        """Printed once in the terminal, so a wrong position can be diagnosed from a screenshot."""
+        scr = self.screen()
+        full, free = scr.geometry(), scr.availableGeometry()
+        print(f"[FeiFei] docked={self._docked} screen={full.width()}x{full.height()} "
+              f"free-bottom={free.bottom() + 1} window-top={self.y()} window-bottom={self.y() + self.height()}")
 
     # ------------------------------------------------------------------ speech
     def say(self, text: str, ms: int = 6000):
         text = text.strip()
-        self._bubble_text = text if len(text) <= 110 else text[:107] + "…"
+        self._bubble_text = text if len(text) <= 90 else text[:87] + "…"
         self._bubble_timer.start(ms)
         self.update()
 
@@ -200,15 +264,32 @@ class FeiFeiPet(QWidget):
             self._next_blink -= 1
             if self._next_blink <= 0:
                 self._blink = 4
-                self._next_blink = random.randint(60, 180)
+                self._next_blink = random.randint(60, 180) * (2 if self.bot.focus.mode == 'focus' else 1)
         if self._happy:
             self._happy -= 1
 
-        # eyes follow the mouse, gently
-        centre = self.mapToGlobal(QPoint(int(PAD + 74 * SCALE), int(PAD + BUBBLE_H + 62 * SCALE)))
+        ev = self.bot.poll_focus()
+        if ev:
+            kind, msg = ev
+            self.say(msg, 10000 if kind != "one_minute" else 5000)
+            if kind != "one_minute":
+                self._happy = 70
+            if self.chat_dialog is not None and self.chat_dialog.isVisible():
+                self.chat_dialog.append("FeiFei", msg)
+
+        if self._docked and self._t % 30 == 0 and self._drag_pos is None:
+            area = self._area()                      # the Dock may have been resized, hidden or moved to another screen
+            self.move(max(area.left(), min(self.x(), area.right() - self.width())), self._snap_y())
+            self._dock_chat()
+
+        focusing = self.bot.focus.mode == "focus" and not self.bot.focus.paused
+        # eyes follow the mouse, gently (while she is helping you focus she looks down at her book)
+        centre = self.mapToGlobal(QPoint(int(self._ox + 74 * SCALE), int(self._art_y() + 62 * SCALE)))
         d = QCursor.pos() - centre
         dist = math.hypot(d.x(), d.y())
-        if dist > 1:
+        if focusing:
+            target = (0.0, 3.5)
+        elif dist > 1:
             k = min(1.0, dist / 300)
             target = (d.x() / dist * 4 * k, d.y() / dist * 3 * k)
         else:
@@ -224,8 +305,8 @@ class FeiFeiPet(QWidget):
         if self._bubble_text:
             self._paint_bubble(p)
 
-        bob = math.sin(self._t / 18) * 2.5
-        p.translate(PAD, PAD + BUBBLE_H + bob)
+        bob = math.sin(self._t / 18) * (0.8 if self.bot.focus.mode == "focus" and not self.bot.focus.paused else 2.5)
+        p.translate(self._ox, self._art_y() + bob)
         p.scale(SCALE, SCALE)
         p.setPen(Qt.PenStyle.NoPen)
 
@@ -259,42 +340,83 @@ class FeiFeiPet(QWidget):
             p.drawRect(dot.translated(3, 3))
             p.setBrush(INK)
             p.drawRect(dot)
+        p.resetTransform()
+        if self.bot.focus.running:
+            self._paint_timer(p)
         p.end()
 
+    def _paint_timer(self, p: QPainter):
+        """A small pill under her: what is running, a progress fill, and the time left."""
+        f = self.bot.focus
+        w, h = 118.0, 26.0
+        x = self._ox + 74 * SCALE - w / 2
+        y = PAD + BUBBLE_H + 4 if self._docked else self._art_y() + self._pet_h + 8
+        pill = QPainterPath()
+        pill.addRoundedRect(QRectF(x, y, w, h), h / 2, h / 2)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(INK)
+        p.drawPath(pill)
+        p.save()
+        p.setClipPath(pill)
+        p.setBrush(QColor(255, 255, 255, 46))
+        p.drawRect(QRectF(x, y, w * f.progress(), h))        # fills up as time passes
+        p.restore()
+
+        label = "PAUSED" if f.paused else ("BREAK" if f.mode == "break" else "FOCUS")
+        small = QFont()
+        small.setPointSizeF(7.5)
+        small.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.1)
+        p.setFont(small)
+        p.setPen(QColor("#bdbdbd"))
+        p.drawText(QRectF(x + 12, y, 52, h), label, QTextOption(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft))
+
+        big = QFont("Menlo")
+        big.setStyleHint(QFont.StyleHint.Monospace)
+        big.setPointSizeF(11.5)
+        big.setBold(True)
+        p.setFont(big)
+        p.setPen(QColor("#ffffff") if not f.paused else QColor("#8a8a8a"))
+        p.drawText(QRectF(x, y, w - 12, h), f.label(), QTextOption(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight))
+
     def _paint_bubble(self, p: QPainter):
-        rect = QRectF(PAD, PAD, self.width() - 2 * PAD, BUBBLE_H - 20)
+        rect = QRectF(PAD, PAD, self.width() - 2 * PAD, BUBBLE_H - 16)
         body = QPainterPath()
         body.addRoundedRect(rect, 14, 14)
-        tip_x = PAD + 74 * SCALE
+        tip_x = self._ox + 74 * SCALE
         tail = QPainterPath()
         tail.addPolygon(QPolygonF([
-            QPointF(tip_x - 9, rect.bottom() - 1),
-            QPointF(tip_x + 9, rect.bottom() - 1),
-            QPointF(tip_x, rect.bottom() + 12),
+            QPointF(tip_x - 7, rect.bottom() - 1),
+            QPointF(tip_x + 7, rect.bottom() - 1),
+            QPointF(tip_x, rect.bottom() + 9),
         ]))
         p.setPen(QPen(INK, 1.5))
         p.setBrush(QColor(255, 255, 255, 245))
         p.drawPath(body.united(tail))
 
         font = QFont()
-        font.setPointSizeF(11.5)
+        font.setPointSizeF(9.5)
         p.setFont(font)
         p.setPen(INK)
         opt = QTextOption(Qt.AlignmentFlag.AlignCenter)
         opt.setWrapMode(QTextOption.WrapMode.WordWrap)
-        p.drawText(rect.adjusted(12, 6, -12, -6), self._bubble_text, opt)
+        p.drawText(rect.adjusted(10, 4, -10, -4), self._bubble_text, opt)
 
     # ------------------------------------------------------------------- mouse
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_pos = event.globalPosition().toPoint()
+            self._raw = QPoint(self.pos())
             event.accept()
 
     def mouseMoveEvent(self, event):
         if event.buttons() & Qt.MouseButton.LeftButton and self._drag_pos is not None:
             now = event.globalPosition().toPoint()
-            self.move(self.pos() + now - self._drag_pos)
+            self._raw = self._raw + now - self._drag_pos       # where she would be if she were free
             self._drag_pos = now
+            if self._docked:
+                self.move(self._raw.x(), self._snap_y())      # slides along the Dock, stays on it
+            else:
+                self.move(self._raw)
             self._dock_chat()
             event.accept()
 
@@ -302,6 +424,7 @@ class FeiFeiPet(QWidget):
         if event.button() == Qt.MouseButton.LeftButton and self._drag_pos is not None:
             moved = (event.globalPosition().toPoint() - self._drag_pos).manhattanLength()
             self._drag_pos = None
+            self._settings.setValue("x", self.x())
             if moved < 3:
                 self._happy = 18
                 self.open_chat()
@@ -309,18 +432,49 @@ class FeiFeiPet(QWidget):
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
+        # frameless + transparent corners so the rounded black card shows (otherwise macOS draws a square grey box)
+        menu.setWindowFlags(menu.windowFlags() | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint)
+        menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        menu.setStyleSheet(MENU_STYLE)
         menu.addAction("Chat with FeiFei", self.open_chat)
         menu.addSeparator()
+        f = self.bot.focus
+        if f.running:
+            if f.paused:
+                menu.addAction("Resume timer", lambda: self._run("resume"))
+            else:
+                menu.addAction("Pause timer", lambda: self._run("pause"))
+            menu.addAction(f"Stop timer ({f.label()} left)", lambda: self._run("stop timer"))
+        else:
+            menu.addAction("Set timer…", self.open_picker)
+            menu.addAction("Focus 25 min", lambda: self._run("focus 25"))
+            menu.addAction("Focus 50 min", lambda: self._run("focus 50"))
+            menu.addAction("Break 5 min", lambda: self._run("break 5"))
+        menu.addSeparator()
+        dock = menu.addAction("Sit on the Dock")
+        dock.setCheckable(True)
+        dock.setChecked(self._docked)
+        dock.toggled.connect(self.set_docked)
         menu.addAction("Quit FeiFei", QApplication.instance().quit)
         menu.exec(event.globalPos())
 
+    def _run(self, command: str):
+        """Same as typing the command in the chat."""
+        reply = self.bot.generate_response(command)
+        self.say(reply.splitlines()[0], 4000)
+        if self.chat_dialog is not None and self.chat_dialog.isVisible():
+            self.chat_dialog.append("You", command)
+            self.chat_dialog.append("FeiFei", reply)
+
     def _dock_chat(self):
-        """Put the chat card beside the pet (right side, or left if there is no room)."""
-        dlg = self.chat_dialog
-        if dlg is None or not dlg.isVisible():
-            return
+        for dlg in (self.chat_dialog, self.picker):
+            if dlg is not None and dlg.isVisible():
+                self._place_beside(dlg)
+
+    def _place_beside(self, dlg):
+        """Put a card beside the pet (right side, or left if there is no room)."""
         geo = self.frameGeometry()
-        area = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        area = self._area()
         x = geo.right() + 8
         if x + dlg.width() > area.right():
             x = geo.left() - dlg.width() - 8
@@ -329,12 +483,28 @@ class FeiFeiPet(QWidget):
         y = max(area.top(), min(y, area.bottom() - dlg.height()))
         dlg.move(x, y)
 
+    def open_picker(self):
+        if self.picker is None:
+            self.picker = TimerPicker(self)
+            self.picker.chosen.connect(lambda mode, m: self._run(f"{mode} {m}"))
+        if self.picker.isVisible():
+            self.picker.hide()
+            return
+        if self.chat_dialog is not None:
+            self.chat_dialog.hide()                  # one card at a time beside her
+        self.picker.show()
+        self._place_beside(self.picker)
+        self.picker.raise_()
+        self.picker.activateWindow()
+
     def open_chat(self):
         if self.chat_dialog is None:
             self.chat_dialog = ChatDialog(self.bot, self)
         if self.chat_dialog.isVisible():          # click again = tuck the chat away
             self.chat_dialog.hide()
             return
+        if self.picker is not None:
+            self.picker.hide()
         self.chat_dialog.show()
         self._dock_chat()
         self.chat_dialog.raise_()
