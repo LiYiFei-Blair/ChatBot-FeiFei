@@ -62,3 +62,7 @@ Decision: no bubble at all. The chat card opens by itself when she wakes up and 
 what is coming up, and today's weather (fetched in the background, so the card appears at once). Timer events
 (finished, break over) are also announced in the card; in the last minute the timer pill blinks. Her window is now small (160 wide).
 Weather: Open-Meteo, no key, only a city's coordinates are sent; offline = no weather line. Default London, `set city <name>` to change.
+
+
+## 2026-12-17: free-form questions over all term documents
+Decision: replaced keyword topics (brief_qa) with a small local retrieval-augmented system (knowledge.py). Why: students ask in natural words; retrieval + citations is more trustworthy than a 0.5B model answering alone. Safeguards: confidence gate (idf-weighted match share), "not found" instead of guessing, numbers in model output must appear in sources. Another student's thesis (RAG journalist assistant) was used only as design inspiration; not indexed or shipped. Unverified on a real machine: Qt window changes, dense embeddings, LLM wording.

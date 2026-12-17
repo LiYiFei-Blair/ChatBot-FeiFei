@@ -8,6 +8,7 @@ Type "focus 25", or right-click > Set timer... (a scroll wheel), and a small tim
 She stands on the edge of the Dock; drag her sideways to move her along it. Right-click > Sit on the Dock lifts her off.
 """
 import html
+import re
 import math
 import random
 import sys
@@ -86,6 +87,7 @@ class ChatDialog(QDialog):
 
     W, H = 360, 200
     weather_ready = pyqtSignal(str)
+    reply_ready = pyqtSignal(str)
 
     def __init__(self, bot: UALPetBot, parent=None):
         super().__init__(parent)
@@ -104,7 +106,7 @@ class ChatDialog(QDialog):
         self.input.setPlaceholderText("Ask me something…")
 
         self.send_btn = QPushButton("Send")
-        self.load_btn = QPushButton("Load brief")
+        self.load_btn = QPushButton("Load documents")
         self.load_btn.setObjectName("ghost")
 
         row = QHBoxLayout()
@@ -125,6 +127,8 @@ class ChatDialog(QDialog):
         self.input.returnPressed.connect(self.send_message)
 
         self.bot.pick_file = self._pick_file      # so typing 'load brief' opens the file chooser
+        self.bot.pick_files = self._pick_files
+        self.reply_ready.connect(self._show_reply)
         self.append("FeiFei", bot.opening_message())
         self.weather_ready.connect(lambda t: t and self.append("FeiFei", t))
         threading.Thread(target=lambda: self.weather_ready.emit(bot.weather_text() or ""), daemon=True).start()
@@ -142,17 +146,26 @@ class ChatDialog(QDialog):
                 f'<div style="margin:6px 0;"><b>FeiFei</b><br>{body}</div>')
 
     def _pick_file(self) -> str:
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Choose an assessment brief or handbook", "",
+        files = self._pick_files()
+        return files[0] if files else ""
+
+    def _pick_files(self) -> list:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Choose your briefs, handbooks and guides (select several)", "",
             "Documents (*.pdf *.docx *.txt *.md)")
-        return path
+        return paths
 
     def load_brief(self):
-        path = self._pick_file()
-        if not path:
+        paths = self._pick_files()
+        if not paths:
             return
-        self.append("You", f"load brief ({Path(path).name})")
-        self.append("FeiFei", self.bot.load_brief(path))
+        self.append("You", "load documents (" + ", ".join(Path(p).name for p in paths[:3]) + (" ..." if len(paths) > 3 else "") + ")")
+        self.append("FeiFei", self.bot.load_documents(paths))
+
+    def _show_reply(self, text: str):
+        self.append("FeiFei", text)
+        self.input.setEnabled(True)
+        self.input.setFocus()
 
     def send_message(self):
         user_text = self.input.text().strip()
@@ -160,7 +173,11 @@ class ChatDialog(QDialog):
             return
         self.input.clear()
         self.append("You", user_text)
-        self.append("FeiFei", self.bot.generate_response(user_text))
+        if re.match(r"\s*(load|add)\b", user_text, re.I):          # may open a file chooser: stay on the window thread
+            self.append("FeiFei", self.bot.generate_response(user_text))
+            return
+        self.input.setEnabled(False)                                 # a slow local model must not freeze the window
+        threading.Thread(target=lambda: self.reply_ready.emit(self.bot.generate_response(user_text)), daemon=True).start()
 
 
 class FeiFeiPet(QWidget):

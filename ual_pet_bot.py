@@ -14,6 +14,7 @@ import json
 import random
 import re
 import os
+import shlex
 import subprocess
 import sys
 import threading
@@ -23,7 +24,7 @@ from pathlib import Path
 
 from chatbot_base import ChatbotBase
 from brief_reader import course_title_guess, find_candidates, read_pages
-import brief_qa
+import knowledge
 import weather
 from calendar_export import build_ics
 from focus_timer import FocusTimer
@@ -41,7 +42,8 @@ try:
 except Exception:
     HF_AVAILABLE = False
 
-CHECKPOINT = "Qwen/Qwen2.5-0.5B-Instruct"
+CHECKPOINT = os.environ.get("FEIFEI_MODEL", "Qwen/Qwen2.5-0.5B-Instruct")   # try Qwen/Qwen2.5-1.5B-Instruct for better answers
+OLLAMA_MODEL = os.environ.get("FEIFEI_OLLAMA_MODEL", "")                      # e.g. llama3.2:3b, if Ollama is running
 HERE = Path(__file__).parent
 
 
@@ -58,7 +60,10 @@ class UALPetBot(ChatbotBase):
         self.store = TermStore(store_path)
         self.links = _load_json("links.json")
         self.guide = _load_json("guide.json")
-        self.pick_file = None  # the window sets this to a file chooser; the terminal leaves it empty
+        self.pick_file = None  # the window sets these to file choosers; the terminal leaves them empty
+        self.pick_files = None
+        self.kb: knowledge.Index | None = None     # the search index over all loaded documents
+        self.use_dense = use_llm                   # meaning-based search needs torch; off in tests
         self.session_briefs: list[dict] = []     # briefs read this session (kept on disk only once confirmed)
         self.focus = FocusTimer(focus_clock) if focus_clock else FocusTimer()
         self.export_dir = Path(export_dir) if export_dir else (Path.home() / "Downloads")
@@ -77,7 +82,7 @@ class UALPetBot(ChatbotBase):
         self.idea_kw = re.compile(r"\b(idea|inspiration|suggest)\b", re.I)
         self.remind_on_kw = re.compile(r"(remind me daily|daily reminder)", re.I)
         self.remind_off_kw = re.compile(r"(stop reminder|turn off reminder)", re.I)
-        self.load_kw = re.compile(r"\b(?:load|read|add|upload)\s+(?:my\s+|a\s+|the\s+)?(?:brief|handbook|assessment)s?\b\s*(?P<path>.*)", re.I)
+        self.load_kw = re.compile(r"\b(?:load|read|add|upload)\s+(?:my\s+|a\s+|the\s+)?(?:brief|handbook|assessment|document|doc|file|guide)s?\b\s*(?P<path>.*)", re.I)
         self.forget_kw = re.compile(r"\b(forget|delete|clear)\b.*\b(term|data|everything|deadlines)\b", re.I)
         self.others_kw = re.compile(r"\bshow others?\b", re.I)
         self.colleges_kw = re.compile(r"\b(colleges?|institutes?|about ual|what is ual)\b", re.I)
@@ -104,6 +109,7 @@ class UALPetBot(ChatbotBase):
         if use_llm and HF_AVAILABLE:
             threading.Thread(target=self._load_llm, daemon=True).start()
         self.max_new_tokens, self.temperature, self.top_p = 50, 0.4, 0.9
+        self.rebuild_kb()
 
     def _load_llm(self):
         try:
@@ -211,41 +217,72 @@ class UALPetBot(ChatbotBase):
         return "Coming up:\n" + "\n".join(self._row(*r) for r in rows)
 
     # ----------------------------------------------------- loading a brief
-    def load_brief(self, path_text: str) -> str:
-        path_text = path_text.strip().strip("\"'").replace("\\ ", " ")
-        if not path_text:
-            if self.pick_file:
-                path_text = self.pick_file() or ""
-            if not path_text:
-                return "Tell me where the file is, e.g. load brief ~/Downloads/brief.pdf"
+    def _paths_from(self, path_text: str) -> list[str]:
+        """Typed paths: one path (spaces allowed) or several quoted / space-separated ones."""
+        t = path_text.strip().replace("\\ ", " ")
+        if not t:
+            return []
+        whole = t.strip("\"'")
+        if Path(whole).expanduser().exists():
+            return [whole]
         try:
-            pages = read_pages(path_text)
-        except (FileNotFoundError, ValueError, RuntimeError) as e:
-            return str(e)
-        if not any(t.strip() for _, t in pages):
-            return "I opened the file but found no text in it. It may be a scanned image, which I can't read yet."
-        fname = Path(path_text).name
-        cands = find_candidates(pages, self._today(), fname)
+            parts = shlex.split(path_text)
+        except ValueError:
+            parts = [whole]
+        return parts or [whole]
+
+    def load_brief(self, path_text: str) -> str:
+        """'load brief': one or several documents. Also used by the Load button."""
+        paths = self._paths_from(path_text)
+        if not paths:
+            picker = self.pick_files or (lambda: [self.pick_file()] if self.pick_file else [])
+            paths = [p for p in (picker() or []) if p]
+            if not paths:
+                return "Tell me where the files are, e.g. load brief ~/Downloads/brief.pdf (you can give several)."
+        return self.load_documents(paths)
+
+    def load_documents(self, paths: list[str]) -> str:
+        read, problems, cands, course_of, total_pages = [], [], [], {}, 0
+        for p in paths:
+            try:
+                pages = read_pages(p)
+            except (FileNotFoundError, ValueError, RuntimeError) as e:
+                problems.append(str(e))
+                continue
+            fname = Path(p).name
+            if not any(t.strip() for _, t in pages):
+                problems.append(f"{fname}: no text found. It may be a scanned image, which I can't read yet.")
+                continue
+            course = course_title_guess(pages, p)
+            course_of[fname] = course
+            self.session_briefs = [x for x in self.session_briefs if x["file"] != fname]
+            self.session_briefs.append({"file": fname, "course": course, "pages": pages})
+            self.store.add_brief(fname, course, pages)       # she keeps the text so you can ask about it later
+            cands += find_candidates(pages, self._today(), fname)
+            read.append(fname)
+            total_pages += len(pages)
+        if not read:
+            return "\n".join(problems) or "I couldn't read any of those files."
+        self.rebuild_kb()
         deadlines = [c for c in cands if c.kind == "deadline"]
         others = [c for c in cands if c.kind == "other"]
-        course = course_title_guess(pages, path_text)
-        self.session_briefs = [x for x in self.session_briefs if x["file"] != fname]
-        self.session_briefs.append({"file": fname, "course": course, "pages": pages})
+        names = ", ".join(read) if len(read) <= 3 else f"{len(read)} documents"
+        head = (f"I've read {names} ({self.kb.chunks.__len__() if self.kb else 0} passages in all). "
+                "You can now ask me anything about them, in your own words. "
+                "I keep their text on this computer only; 'forget my term' deletes it.")
+        head += ("\nProblems: " + " ".join(problems)) if problems else ""
         if not deadlines:
-            self.pending = None
+            self.pending = {"deadlines": [], "others": others, "course_of": course_of} if others else None
             extra = f" I did see {len(others)} other date(s); say 'show others' to look." if others else ""
-            if others:
-                self.pending = {"deadlines": [], "others": others, "course": course}
-            return f"I couldn't find a clear deadline in {Path(path_text).name}.{extra} You can still tell me one by hand later."
-        self.pending = {"deadlines": deadlines, "others": others, "course": course}
-        lines = [f"I found {len(deadlines)} possible deadline(s) in {Path(path_text).name} (course: {course}):"]
+            return f"{head}\nI couldn't find a clear deadline in them.{extra}"
+        self.pending = {"deadlines": deadlines, "others": others, "course_of": course_of}
+        lines = [head, f"I found {len(deadlines)} possible deadline(s):"]
         for i, c in enumerate(deadlines, 1):
             page = f"p.{c.page}" if c.page else "text"
             guess = " [year guessed, please check]" if c.year_guessed else ""
-            lines.append(f"{i}. {c.label()}{guess}\n   {page}: \"{c.sentence[:110]}\"")
-        lines.append("I only remember what you confirm. Say 'keep all', 'keep 1 3' or 'none'. "
-                     "To rename the course say 'course: <name>'. You can already ask me questions about this brief, "
-                     "e.g. 'what's the word count?'.")
+            lines.append(f"{i}. {c.label()}{guess} ({c.source_file}, {course_of.get(c.source_file, '')})\n   {page}: \"{c.sentence[:110]}\"")
+        lines.append("I only remember deadlines you confirm. Say 'keep all', 'keep 1 3' or 'none'. "
+                     "To rename the course say 'course: <name>'.")
         if others:
             lines.append(f"({len(others)} other date(s) ignored, e.g. releases and feedback. Say 'show others' to see them.)")
         return "\n".join(lines)
@@ -255,8 +292,10 @@ class UALPetBot(ChatbotBase):
         t = text.lower().strip()
         pend = self.pending
         if t.startswith("course:"):
-            pend["course"] = text.split(":", 1)[1].strip() or pend["course"]
-            return f"Course name set to '{pend['course']}'. Now say 'keep all', 'keep 1 3' or 'none'."
+            name = text.split(":", 1)[1].strip()
+            if name:
+                pend["course_of"] = {f: name for f in pend["course_of"]}
+            return f"Course name set to '{name or 'unchanged'}'. Now say 'keep all', 'keep 1 3' or 'none'."
         if self.others_kw.search(t):
             return self._show_others()
         if re.fullmatch(r"(none|no|nope|cancel|n)", t):
@@ -274,18 +313,17 @@ class UALPetBot(ChatbotBase):
         bad = [n for n in picks if not 1 <= n <= len(pend["deadlines"])]
         if bad:
             return f"I only have numbers 1 to {len(pend['deadlines'])}. Try again?"
-        added = sum(self.store.add_confirmed(pend["deadlines"][n - 1], pend["course"]) for n in picks)
+        cof = pend["course_of"]
+        added = sum(self.store.add_confirmed(pend["deadlines"][n - 1], cof.get(pend["deadlines"][n - 1].source_file, "Course"))
+                    for n in picks)
+        for sb in self.session_briefs:                      # keep stored course names in step with a rename
+            if sb["file"] in cof and cof[sb["file"]] != sb["course"]:
+                sb["course"] = cof[sb["file"]]
+                self.store.add_brief(sb["file"], sb["course"], sb["pages"])
         self.pending = None
         skipped = len(picks) - added
         extra = f" ({skipped} already known.)" if skipped else ""
-        kept = ""
-        for sb in self.session_briefs:
-            if sb["course"] == pend["course"] or len(self.session_briefs) == 1 or sb is self.session_briefs[-1]:
-                self.store.add_brief(sb["file"], pend["course"], sb["pages"])
-                kept = (" I also keep the brief's text on this computer so you can ask about it. "
-                        "'forget my term' deletes it.")
-                break
-        return f"Saved {added} deadline(s) for {pend['course']}.{extra}{kept}\n" + self.upcoming_text()
+        return f"Saved {added} deadline(s).{extra}\n" + self.upcoming_text()
 
     def _show_others(self) -> str:
         pend = self.pending
@@ -351,6 +389,8 @@ class UALPetBot(ChatbotBase):
 
         if self.forget_kw.search(text):
             self.store.forget()
+            self.session_briefs = []
+            self.rebuild_kb()
             self.pending = None
             return "Done. I've forgotten your deadlines and term data."
 
@@ -361,7 +401,7 @@ class UALPetBot(ChatbotBase):
             self.store.daily_reminder = False
             return "FeiFei puts away the reminder wand"
 
-        for handler in (self.focus_reply, self.calendar_reply, self.week_reply, self.weather_reply, self.brief_reply):
+        for handler in (self.focus_reply, self.calendar_reply, self.week_reply, self.weather_reply):
             r = handler(text)
             if r is not None:
                 return r
@@ -384,12 +424,16 @@ class UALPetBot(ChatbotBase):
                 return "I don't have a timetable yet. I can learn deadlines from a brief; a timetable is still on my to-do list."
             return "Here is your timetable:\n" + "\n".join(f"- {d}: {c}" for d, c in tt.items())
 
-        if self.deadline_kw.search(text):
+        if self.deadline_kw.search(text) and (self.store.has_items() or self.kb is None):
             return self.upcoming_text()
 
         g = self.guide_reply(text)
         if g:
             return g
+
+        d = self.docs_reply(text)
+        if d is not None:
+            return d
 
         l = self.link_reply(text)
         if l:
@@ -399,24 +443,72 @@ class UALPetBot(ChatbotBase):
         warns = self.check_deadlines() if self.daily_reminder else []
         return reply + ("\n\nFeiFei Reminder:\n" + "\n".join(warns) if warns else "")
 
-    # ------------------------------------------------- ask your brief
+    # ------------------------------------------------- ask your documents
     def all_briefs(self) -> list[dict]:
-        seen = {b["file"] for b in self.session_briefs}
-        return self.session_briefs + [b for b in self.store.briefs() if b["file"] not in seen]
+        seen = {x["file"] for x in self.session_briefs}
+        return self.session_briefs + [x for x in self.store.briefs() if x["file"] not in seen]
 
-    def brief_reply(self, text: str):
-        if not brief_qa.looks_like_question(text):
+    def rebuild_kb(self):
+        """(Re)build the search index from every document she holds."""
+        chunks = []
+        for doc in self.all_briefs():
+            label = re.sub(r"\s+", " ", re.sub(r"[_]+", " ", Path(doc["file"]).stem)).strip() or doc["file"]
+            chunks += knowledge.chunk_pages(label, [(p, t) for p, t in doc["pages"]])
+        self.kb = knowledge.Index(chunks) if chunks else None
+        if self.kb is not None and self.use_dense:
+            knowledge.add_dense_in_background(self.kb)
+
+    _ASKING = re.compile(r"\?\s*$|^\s*(?:what|when|where|who|which|why|how|can|could|do|does|did|is|are|am|will|should|"
+                         r"must|may|tell me|explain|ask:)\b|\b(?:can|do|should|am|must)\s+i\b|[吗么？]|怎么|如何|多少|什么|哪|能不能|可以|是否|有没有|几", re.I)
+    _SMALLTALK = re.compile(r"how are you|how's it going|what'?s up|who are you|what are you|thank|your name|how old|你好|谢谢|你是谁", re.I)
+
+    def _doc_llm(self, prompt: str) -> str | None:
+        """Let a local model word the answer. Returns None when no model is available (she then quotes)."""
+        if OLLAMA_MODEL:
+            try:
+                import urllib.request
+                req = urllib.request.Request("http://localhost:11434/api/generate", method="POST",
+                                             headers={"Content-Type": "application/json"},
+                                             data=json.dumps({"model": OLLAMA_MODEL, "prompt": prompt, "stream": False,
+                                                              "options": {"temperature": 0.1, "num_predict": 160}}).encode())
+                with urllib.request.urlopen(req, timeout=120) as r:      # localhost only
+                    return json.loads(r.read().decode()).get("response", "")
+            except Exception:
+                pass
+        if not self.llm_available:
             return None
-        briefs = self.all_briefs()
-        if not briefs:
-            return ("I haven't read a brief yet. Say 'load brief' first, then ask me things like "
-                    "'what's the word count?'") if brief_qa.ASK_PREFIX.match(text) else None
-        return brief_qa.answer(text, briefs)
+        try:
+            if getattr(self.tokenizer, "chat_template", None):
+                text = self.tokenizer.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False,
+                                                          add_generation_prompt=True)
+            else:
+                text = prompt
+            tok = self.tokenizer(text, return_tensors="pt").to(self.device)
+            out = self.model.generate(**tok, max_new_tokens=140, do_sample=False)
+            return self.tokenizer.decode(out[0][tok["input_ids"].shape[-1]:], skip_special_tokens=True)
+        except Exception:
+            return None
+
+    def docs_reply(self, text: str):
+        """Any question about the loaded documents, in ordinary words."""
+        forced = bool(re.match(r"^\s*ask\s*:", text, re.I))
+        q = re.sub(r"^\s*ask\s*:\s*", "", text, flags=re.I)
+        if not forced and not self._ASKING.search(text):
+            return None
+        if self.kb is None:
+            return ("I haven't read any documents yet. Press 'Load documents' and choose your briefs and handbooks, "
+                    "then ask me anything about them.") if forced else None
+        if self._SMALLTALK.search(q):
+            return None
+        reply = knowledge.answer(q, self.kb, self._doc_llm)
+        if reply == knowledge.NOT_FOUND and len(knowledge.tokens(q)) < 2 and not forced:
+            return None
+        return reply
 
     # ------------------------------------------------ opening message + weather
     def opening_message(self) -> str:
         """First lines in the chat: how to start, then what is coming up."""
-        lines = ["Hi! Say 'load brief' or press the button, and I'll learn your deadlines."]
+        lines = ["Hi! Press 'Load documents' and pick your briefs and handbooks. Then ask me anything about them, or what's due."]
         today = self._today()
         rows = self.store.upcoming(today)[:3]
         if rows:
@@ -552,10 +644,10 @@ class UALPetBot(ChatbotBase):
 
     def help_text(self) -> str:
         return ("Things I can do:\n"
-                "- load brief: I read your brief and propose deadlines\n"
+                "- load documents (several at once): I read them and propose deadlines\n"
+                "- then ask me anything about them, in your own words\n"
                 "- what's due / ddl / this week: your deadlines\n"
                 "- weather / weather in <city> / set city <city>\n"
-                "- ask about your brief: word count, format, marking, late penalty...\n"
                 "- export calendar: deadlines into Apple/Google Calendar\n"
                 "- focus 25 / break / pause / stop: a small study timer\n"
                 "- open library / moodle / portal / github / slack\n"

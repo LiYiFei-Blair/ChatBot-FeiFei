@@ -76,3 +76,14 @@ The real test is a set of real briefs, to be run before anyone relies on this.
 ## Files
 `ual_pet_bot.py` the pet's brain · `brief_reader.py` finds dates in documents · `term_store.py` remembers confirmed deadlines · `brief_qa.py` quotes answers from a brief · `calendar_export.py` makes the .ics · `weather.py` today's weather · `focus_timer.py` the timer logic · `feifei_widgets.py` + `wheel_model.py` the scroll-wheel picker ·
 `links.json` `guide.json` `replies.py` content · `docs/history/` the original 2025 commit notes · `legacy/` the first window prototype.
+
+
+## Ask FeiFei anything about your term (v2.1)
+
+Press **Load documents**, choose all the briefs, handbooks and guides for the term (several at once), then just ask in your own words, e.g. "what's the word count?", "can I use ChatGPT?", "怎么预约tutorial". No keywords needed (Chinese questions work for common topics; answers quote the English text).
+
+How it works (`knowledge.py`): documents are split into ~90-word passages with page numbers; the best passages are found by BM25 + synonyms (and, optionally, meaning-based embeddings); FeiFei quotes the best sentences with page citations. If a local model is available it words the answer, but only from those passages and every number it states must appear in them; otherwise she quotes. If nothing relevant is found she says so rather than guessing.
+
+- **Privacy:** document text stays on this computer (`term_data_briefs.json`, git-ignored). `forget my term` deletes it. No accounts or passwords.
+- **Optional upgrades:** `FEIFEI_MODEL=Qwen/Qwen2.5-1.5B-Instruct` for a better small model; `FEIFEI_OLLAMA_MODEL=llama3.2:3b` if Ollama is running locally; dense search needs torch and a one-off ~90 MB download.
+- **Limits:** scanned PDFs (images) can't be read; she only knows what is written in your documents (e.g. no tutorial booking steps if the handbook has none); small models can be wrong, so check the cited page.
